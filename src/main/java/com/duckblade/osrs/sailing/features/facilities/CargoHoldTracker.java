@@ -10,6 +10,7 @@ import com.duckblade.osrs.sailing.module.PluginLifecycleComponent;
 import com.google.common.base.Joiner;
 import com.google.common.base.Splitter;
 import com.google.common.collect.HashMultiset;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multiset;
@@ -18,13 +19,19 @@ import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Graphics2D;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Actor;
+import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameObject;
 import net.runelite.api.GameState;
@@ -35,6 +42,7 @@ import net.runelite.api.Player;
 import net.runelite.api.Point;
 import net.runelite.api.Skill;
 import net.runelite.api.coords.WorldPoint;
+import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.events.MenuOptionClicked;
@@ -54,6 +62,7 @@ import net.runelite.client.ui.overlay.OverlayLayer;
 import net.runelite.client.ui.overlay.OverlayPosition;
 import net.runelite.client.ui.overlay.OverlayUtil;
 import net.runelite.client.util.ColorUtil;
+import net.runelite.client.util.Text;
 
 @Slf4j
 @Singleton
@@ -65,6 +74,7 @@ public class CargoHoldTracker
 	private static final String CONFIG_PREFIX = "cargoHoldInventory_";
 
 	private static final int UNKNOWN_ITEM = -1;
+	private static final int NO_BOAT = -1;
 
 	// todo cargo pickup and dropoff
 	// these aren't necessary as of dec 4 2025 but jagex has said that is temporary (we'll see)
@@ -83,13 +93,28 @@ public class CargoHoldTracker
 		"Woooo wooo wooooo woooo."
 	);
 
-	private static final Set<Integer> CARGO_INVENTORY_IDS = ImmutableSet.of(
+	// "The cargo hold is full. It has a max capacity of 160."
+	// "Your crewmate on the salvaging hook cannot salvage as the cargo hold is full."
+	private static final Pattern MSG_CARGO_HOLD_FULL =
+		Pattern.compile("^(?:The|Your crewmate .+ as the) cargo hold is full\\.");
+
+	// index is boat slot
+	private static final List<Integer> CARGO_INVENTORY_IDS = ImmutableList.of(
 		InventoryID.SAILING_BOAT_1_CARGOHOLD,
 		InventoryID.SAILING_BOAT_2_CARGOHOLD,
 		InventoryID.SAILING_BOAT_3_CARGOHOLD,
 		InventoryID.SAILING_BOAT_4_CARGOHOLD,
 		InventoryID.SAILING_BOAT_5_CARGOHOLD
 	);
+
+	// index is boat slot
+	private static final int[] BOAT_OWNED_VARBITS = {
+		VarbitID.SAILING_BOAT_1_OWNED,
+		VarbitID.SAILING_BOAT_2_OWNED,
+		VarbitID.SAILING_BOAT_3_OWNED,
+		VarbitID.SAILING_BOAT_4_OWNED,
+		VarbitID.SAILING_BOAT_5_OWNED,
+	};
 
 	private static final char CONFIG_DELIMITER_PAIRS = ';';
 	private static final char CONFIG_DELIMITER_KV = ':';
@@ -105,6 +130,13 @@ public class CargoHoldTracker
 	private static final int DEPOSIT_ALL_APPROACH_MAX_DELAY = 7;
 
 	private static final String MENU_OPTION_DEPOSIT_ALL = "Deposit-all";
+	private static final String MENU_OPTION_BANK_CARGO = "Bank-cargo";
+	private static final String MENU_OPTION_TALK_TO = "Talk-to";
+	private static final String MENU_OPTION_COLLECT_FROM = "Collect From";
+
+	// "2 - Swift Gull", numbered by position in the list rather than by boat slot
+	// the last boarded boat is listed separately without a number
+	private static final Pattern BOAT_SELECTION_TITLE = Pattern.compile("^([1-5]) - ");
 
 	private final Client client;
 	private final ConfigManager configManager;
@@ -128,6 +160,11 @@ public class CargoHoldTracker
 	private boolean pendingDeposit;
 	private boolean sawItemContainerUpdate;
 	private boolean sawInventoryContainerUpdate;
+
+	private final CrewBankCargoDialogue crewBankCargoDialogue = new CrewBankCargoDialogue();
+	private int crewBankBoatSlot = NO_BOAT; // boat chosen for crew to unload, if not the last boarded
+	private int crewBankedBoatSlot = NO_BOAT; // boat most recently unloaded, and what was in it
+	private Multiset<Integer> crewBankedItems = ImmutableMultiset.of();
 
 	private int lastXp;
 	private boolean pendingJenkinsAction;
@@ -170,6 +207,10 @@ public class CargoHoldTracker
 	{
 		cargoHoldItems.clear();
 		resetInventoryDeltaState();
+		crewBankCargoDialogue.reset();
+		crewBankBoatSlot = NO_BOAT;
+		crewBankedBoatSlot = NO_BOAT;
+		crewBankedItems = ImmutableMultiset.of();
 		pendingJenkinsAction = false;
 	}
 
@@ -229,8 +270,7 @@ public class CargoHoldTracker
 
 		if (MSG_CREWMATE_SALVAGE_FULL.equals(e.getOverheadText()))
 		{
-			set(UNKNOWN_ITEM, maxCapacity() - usedCapacity());
-			writeToConfig();
+			fillCargoHold();
 			return;
 		}
 
@@ -238,6 +278,47 @@ public class CargoHoldTracker
 		{
 			pendingJenkinsAction = true;
 		}
+	}
+
+	@Subscribe
+	public void onChatMessage(ChatMessage e)
+	{
+		if (e.getType() == ChatMessageType.SPAM || e.getType() == ChatMessageType.GAMEMESSAGE)
+		{
+			if (SailingUtil.isSailing(client) && isCargoHoldFullMessage(e.getMessage()))
+			{
+				fillCargoHold();
+			}
+			return;
+		}
+
+		switch (crewBankCargoDialogue.onMessage(e.getType(), e.getMessage(), client.getTickCount()))
+		{
+			case EMPTIED:
+				crewBankedBoatSlot = crewBankBoatSlot != NO_BOAT ? crewBankBoatSlot : currentBoatSlot();
+				crewBankedItems = ImmutableMultiset.copyOf(cargoHold(crewBankedBoatSlot));
+				crewBankBoatSlot = NO_BOAT;
+				log.debug("crew banked cargo from boat {}: {}", crewBankedBoatSlot, e.getMessage());
+				cargoHold(crewBankedBoatSlot).clear();
+				writeToConfig(crewBankedBoatSlot);
+				break;
+
+			case NOT_EMPTIED:
+				crewBankBoatSlot = NO_BOAT;
+				if (crewBankedBoatSlot != NO_BOAT && cargoHold(crewBankedBoatSlot).isEmpty())
+				{
+					log.debug("crew couldn't bank cargo from boat {} after all", crewBankedBoatSlot);
+					cargoHold(crewBankedBoatSlot).addAll(crewBankedItems);
+					writeToConfig(crewBankedBoatSlot);
+				}
+				crewBankedBoatSlot = NO_BOAT;
+				break;
+		}
+	}
+
+	static boolean isCargoHoldFullMessage(String message)
+	{
+		return MSG_CARGO_HOLD_FULL.matcher(Text.removeTags(message)).find();
 	}
 
 	@Subscribe
@@ -262,15 +343,20 @@ public class CargoHoldTracker
 			return;
 		}
 
-		if (!CARGO_INVENTORY_IDS.contains(e.getContainerId() & 0x4FFF))
+		// choosing a boat sends the hold of every boat that has cargo, not just the current one
+		int boatSlot = CARGO_INVENTORY_IDS.indexOf(e.getContainerId() & 0x4FFF);
+		if (boatSlot == -1)
 		{
 			return;
 		}
 
-		sawItemContainerUpdate = true;
+		if (boatSlot == currentBoatSlot())
+		{
+			sawItemContainerUpdate = true;
+		}
 
 		ItemContainer containerInv = e.getItemContainer();
-		Multiset<Integer> trackedInv = cargoHold();
+		Multiset<Integer> trackedInv = cargoHold(boatSlot);
 		trackedInv.clear();
 		for (Item item : containerInv.getItems())
 		{
@@ -284,11 +370,11 @@ public class CargoHoldTracker
 				continue;
 			}
 
-			add(item.getId(), item.getQuantity());
+			add(boatSlot, item.getId(), item.getQuantity());
 		}
 
-		log.debug("read cargo hold inventory from event {}", trackedInv);
-		writeToConfig();
+		log.debug("read cargo hold inventory for boat {} from event {}", boatSlot, trackedInv);
+		writeToConfig(boatSlot);
 	}
 
 	@Subscribe
@@ -369,6 +455,7 @@ public class CargoHoldTracker
 		Multiset<Integer> cargoHoldToUpdate = cargoHold();
 		Multisets.removeOccurrences(cargoHoldToUpdate, withdrawn);
 		deposited.entrySet().forEach(entry -> cargoHoldToUpdate.add(entry.getElement(), entry.getCount()));
+		dropExcessUnknown(cargoHoldToUpdate, maxCapacity());
 
 		log.debug("updated cargo hold from inventory delta {}", cargoHoldToUpdate);
 		writeToConfig();
@@ -378,6 +465,18 @@ public class CargoHoldTracker
 	public void onMenuOptionClicked(MenuOptionClicked e)
 	{
 		String option = e.getMenuOption();
+		if (MENU_OPTION_BANK_CARGO.equals(option) || MENU_OPTION_TALK_TO.equals(option))
+		{
+			crewBankBoatSlot = NO_BOAT; // last boarded unless another is chosen
+			return;
+		}
+		if (MENU_OPTION_COLLECT_FROM.equals(option))
+		{
+			crewBankBoatSlot = chosenBoatSlot(e.getWidget());
+			log.debug("chose boat {} for crew to unload", crewBankBoatSlot);
+			return;
+		}
+
 		if (MENU_OPTION_DEPOSIT_ALL.equals(option) && CargoHoldTier.fromGameObjectId(e.getId()) != null)
 		{
 			// deposits straight from the game object without opening the interface, possibly after walking over
@@ -434,6 +533,7 @@ public class CargoHoldTracker
 		if (itemsChild != null && Objects.equals(itemsChild.getText(), WIDGET_TEXT_CARGO_HOLD_EMPTY))
 		{
 			cargoHold().clear();
+			writeToConfig();
 		}
 	}
 
@@ -489,6 +589,92 @@ public class CargoHoldTracker
 		return client.getVarbitValue(VarbitID.SAILING_LAST_PERSONAL_BOAT_BOARDED) - 1;
 	}
 
+	/**
+	 * @param button the button clicked in the boat selection interface, below the title of the boat it's for
+	 */
+	private int chosenBoatSlot(Widget button)
+	{
+		Widget list = button != null ? button.getParent() : null;
+		if (list == null)
+		{
+			return NO_BOAT;
+		}
+
+		int position = chosenBoatPosition(button.getIndex(), i ->
+		{
+			Widget child = list.getChild(i);
+			return child != null ? child.getText() : null;
+		});
+		return otherBoatSlot(position, currentBoatSlot(), slot -> client.getVarbitValue(BOAT_OWNED_VARBITS[slot]) != 0);
+	}
+
+	/**
+	 * @return the number in front of the chosen boat's name, or 0 for the last boarded boat
+	 */
+	static int chosenBoatPosition(int buttonIndex, IntFunction<String> textByIndex)
+	{
+		for (int i = buttonIndex - 1; i >= 0; i--)
+		{
+			String text = textByIndex.apply(i);
+			Matcher title = BOAT_SELECTION_TITLE.matcher(text != null ? text : "");
+			if (title.find())
+			{
+				return Integer.parseInt(title.group(1));
+			}
+		}
+
+		return 0;
+	}
+
+	/**
+	 * @param position 1-based position among the owned boats, leaving out the last boarded one
+	 */
+	static int otherBoatSlot(int position, int lastBoardedSlot, IntPredicate owned)
+	{
+		for (int slot = 0; slot < BOAT_OWNED_VARBITS.length; slot++)
+		{
+			if (slot != lastBoardedSlot && owned.test(slot) && --position == 0)
+			{
+				return slot;
+			}
+		}
+
+		return NO_BOAT;
+	}
+
+	private void fillCargoHold()
+	{
+		if (fill(cargoHold(), maxCapacity()))
+		{
+			log.debug("cargo hold is full {}", cargoHold());
+			writeToConfig();
+		}
+	}
+
+	/**
+	 * @return true if anything had to be added
+	 */
+	static boolean fill(Multiset<Integer> hold, int capacity)
+	{
+		int missing = capacity - hold.size();
+		if (missing <= 0)
+		{
+			return false;
+		}
+
+		hold.add(UNKNOWN_ITEM, missing);
+		return true;
+	}
+
+	// a deposit into a hold that was filled up with unknown items is some of those items
+	static void dropExcessUnknown(Multiset<Integer> hold, int capacity)
+	{
+		if (capacity > 0 && hold.size() > capacity)
+		{
+			hold.remove(UNKNOWN_ITEM, hold.size() - capacity);
+		}
+	}
+
 	private int usedCapacity()
 	{
 		return Math.min(maxCapacity(), Math.max(0, cargoHold().size()));
@@ -530,25 +716,18 @@ public class CargoHoldTracker
 
 	private void add(int item, int count)
 	{
-		if (isStackable(item))
-		{
-			cargoHold().setCount(item, 1);
-		}
-		else
-		{
-			cargoHold().add(item, count);
-		}
+		add(currentBoatSlot(), item, count);
 	}
 
-	private void set(int item, int count)
+	private void add(int boatSlot, int item, int count)
 	{
 		if (isStackable(item))
 		{
-			cargoHold().setCount(item, 1);
+			cargoHold(boatSlot).setCount(item, 1);
 		}
 		else
 		{
-			cargoHold().setCount(item, count);
+			cargoHold(boatSlot).add(item, count);
 		}
 	}
 
@@ -580,7 +759,7 @@ public class CargoHoldTracker
 	{
 		String key = configKey(boatSlot);
 		String savedInventory = configManager.getRSProfileConfiguration(SailingConfig.CONFIG_GROUP, key);
-		if (savedInventory != null)
+		if (savedInventory != null && !savedInventory.isEmpty()) // empty hold
 		{
 			Multiset<Integer> hold = cargoHold(boatSlot);
 			CONFIG_SPLITTER.split(savedInventory).forEach((k, v) ->
