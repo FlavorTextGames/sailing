@@ -86,12 +86,15 @@ public class CargoHoldTracker
 	private static final String WIDGET_TEXT_CARGO_HOLD_EMPTY = "This cargo hold has no items to show here.";
 
 	private static final Set<String> JENKINS_MESSAGES = ImmutableSet.of(
-		"Wooo.",
 		"Woooo wooo.",
 		"Woooo wooo wooo.",
 		"Woooo wooooo woooo.",
 		"Woooo wooo wooooo woooo."
 	);
+
+	// no xp arrives while this message box is open, it's all given when the box closes
+	private static final Pattern MSG_INVENTORY_FULL =
+		Pattern.compile("Your inventory is too full to hold any more .+ salvage\\.");
 
 	// "The cargo hold is full. It has a max capacity of 160."
 	// "Your crewmate on the salvaging hook cannot salvage as the cargo hold is full."
@@ -168,6 +171,7 @@ public class CargoHoldTracker
 
 	private int lastXp;
 	private boolean pendingJenkinsAction;
+	private boolean xpDelayed;
 
 	@Inject
 	public CargoHoldTracker(Client client, ConfigManager configManager, BoatTracker boatTracker, CourierTaskTracker courierTaskTracker)
@@ -212,6 +216,7 @@ public class CargoHoldTracker
 		crewBankedBoatSlot = NO_BOAT;
 		crewBankedItems = ImmutableMultiset.of();
 		pendingJenkinsAction = false;
+		xpDelayed = false;
 	}
 
 	@Override
@@ -276,7 +281,16 @@ public class CargoHoldTracker
 
 		if (JENKINS_MESSAGES.contains(e.getOverheadText()))
 		{
-			pendingJenkinsAction = true;
+			if (!xpDelayed)
+			{
+				pendingJenkinsAction = true;
+			}
+			else if (usedCapacity() < maxCapacity()) // he says the same things when the hold is full
+			{
+				log.trace("jenkins salvage without xp");
+				add(ItemID.SAILING_SMALL_SHIPWRECK_SALVAGE, 1);
+				writeToConfig();
+			}
 		}
 	}
 
@@ -290,6 +304,11 @@ public class CargoHoldTracker
 				fillCargoHold();
 			}
 			return;
+		}
+
+		if (e.getType() == ChatMessageType.MESBOX && MSG_INVENTORY_FULL.matcher(e.getMessage()).matches())
+		{
+			xpDelayed = true;
 		}
 
 		switch (crewBankCargoDialogue.onMessage(e.getType(), e.getMessage(), client.getTickCount()))
@@ -324,9 +343,13 @@ public class CargoHoldTracker
 	@Subscribe
 	public void onStatChanged(StatChanged e)
 	{
-		if (e.getSkill() == Skill.SAILING &&
-			lastXp != (lastXp = e.getXp()) &&
-			pendingJenkinsAction)
+		if (e.getSkill() != Skill.SAILING || lastXp == (lastXp = e.getXp()))
+		{
+			return;
+		}
+
+		xpDelayed = false;
+		if (pendingJenkinsAction)
 		{
 			log.trace("jenkins salvage");
 			add(ItemID.SAILING_SMALL_SHIPWRECK_SALVAGE, 1);
